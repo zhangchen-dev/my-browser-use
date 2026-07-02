@@ -1,106 +1,75 @@
-# components/agent.py
-import asyncio, base64, datetime, json, os, subprocess
+import asyncio
+import os
+import subprocess
 from pathlib import Path
-from browser_use import Agent, Browser, Tools, ActionResult, ChatOpenAI, BrowserSession
-from browser_use.browser.events import ScreenshotEvent
+
+from browser_use import Browser, ChatOpenAI
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# 项目当前目录
 PROJECT_DIR = Path(os.path.dirname(os.path.abspath(__file__))).parent
-SCREENSHOT_DIR = PROJECT_DIR / 'screenshots'
-SCREENSHOT_DIR.mkdir(exist_ok=True)
-REPORT_PATH = PROJECT_DIR / 'test_report.md'
+OUTPUT_DIR = PROJECT_DIR / 'output'
+OUTPUT_DIR.mkdir(exist_ok=True)
 
-_GLOBAL_BROWSER_INSTANCE = None
-
-
-def create_llm():
-    """创建并返回LLM实例"""
-    # 使用硅基流动的Qwen-VL模型（多模态）
-    return ChatOpenAI(
-        model='Qwen/Qwen3-VL-32B-Instruct'  # 硅基流动上的正确多模态模型名称
-    )
-    
-    # 如果需要使用Browser Use，可以取消注释下面的代码：
-    # return ChatBrowserUse()
+_BROWSER: Browser | None = None
 
 
-def create_tools():
-    tools = Tools()
-
-    @tools.action(description='点击页面右下侧的"开始演示"按钮')
-    async def click_start_demo(browser_session: BrowserSession) -> ActionResult:
-        page = await browser_session.must_get_current_page()
-        elements = await page.get_elements_by_css_selector('div[class*="DemoMap_startBtn"]')
-        if not elements:
-            return ActionResult(extracted_content='未找到"开始演示"按钮')
-        await elements[0].click()
-        return ActionResult(extracted_content='已成功点击"开始演示"按钮')
-
-    return tools
+def create_llm() -> ChatOpenAI:
+    """创建 LLM 实例，用于 browser-use Agent 推理。"""
+    return ChatOpenAI(model='Qwen/Qwen3.5-397B-A17B')
 
 
-async def on_step_end_hook(agent: Agent):
-    """步骤结束时的钩子函数"""
-    errors = agent.history.errors()
-    last_error = errors[-1] if errors else None
-    if last_error is None:
-        return
-
-    if isinstance(last_error, str) and "Invalid API key" in last_error:
-        print(f'❌ API密钥错误: {last_error}')
-        return
-
+def _get_chrome_user_data_dir() -> str | None:
+    """获取本地 Chrome 用户数据目录路径。"""
     try:
-        # 获取底层 Playwright page 对象
-        playwright_page = await agent.browser_session.get_playwright_page()
-        if playwright_page:
-            timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-            step_num = agent.history.number_of_steps()
-            filepath = SCREENSHOT_DIR / f'fail_step{step_num}_{timestamp}.png'
-            await playwright_page.screenshot(path=str(filepath))
-            print(f'❌ 步骤{step_num}出错 | 截图: {filepath}')
-        else:
-            print(f'❌ 步骤出错，无法获取页面: {last_error}')
-    except Exception as e:
-        print(f'❌ 截图失败: {e} | 错误详情: {last_error}')
-def close_chrome_processes():
+        result = subprocess.run(
+            ['powershell', '-Command', 'Write-Host $env:LOCALAPPDATA\\Google\\Chrome\\User Data'],
+            capture_output=True, text=True, shell=True,
+        )
+        path = result.stdout.strip()
+        return path if path else None
+    except Exception:
+        return None
+
+
+def _close_existing_chrome():
+    """关闭已有 Chrome 进程以避免冲突。"""
     try:
-        subprocess.run(['taskkill', '/f', '/im', 'chrome.exe'],
-                       capture_output=True, text=True, shell=True)
+        subprocess.run(
+            ['taskkill', '/f', '/im', 'chrome.exe'],
+            capture_output=True, text=True, shell=True,
+        )
     except Exception:
         pass
 
 
-async def create_browser():
-    global _GLOBAL_BROWSER_INSTANCE
-    if _GLOBAL_BROWSER_INSTANCE is not None:
-        return _GLOBAL_BROWSER_INSTANCE
+async def create_browser() -> Browser:
+    """创建并启动 browser-use 浏览器实例（单例）。"""
+    global _BROWSER
+    if _BROWSER is not None:
+        return _BROWSER
 
-    close_chrome_processes()
-    try:
-        result = subprocess.run(
-            ['powershell', '-Command', 'Write-Host $env:LOCALAPPDATA\\Google\\Chrome\\User Data'],
-            capture_output=True, text=True, shell=True
-        )
-        user_data_dir = result.stdout.strip()
-        _GLOBAL_BROWSER_INSTANCE = Browser(
-            channel='chrome', user_data_dir=user_data_dir,
-            enable_default_extensions=False, headless=False,
-            window_size=(1440, 1000)
-        )
-        await _GLOBAL_BROWSER_INSTANCE.start()
-    except Exception:
-        _GLOBAL_BROWSER_INSTANCE = Browser(
-            channel='chrome', enable_default_extensions=False, headless=False
-        )
-    return _GLOBAL_BROWSER_INSTANCE
+    _close_existing_chrome()
+    user_data_dir = _get_chrome_user_data_dir()
+
+    kwargs: dict = dict(
+        channel='chrome',
+        enable_default_extensions=False,
+        headless=False,
+        window_size=(1440, 1000),
+    )
+    if user_data_dir:
+        kwargs['user_data_dir'] = user_data_dir
+
+    _BROWSER = Browser(**kwargs)
+    await _BROWSER.start()
+    return _BROWSER
 
 
-def close_browser():
-    global _GLOBAL_BROWSER_INSTANCE
-    if _GLOBAL_BROWSER_INSTANCE is not None:
-        asyncio.run(_GLOBAL_BROWSER_INSTANCE.kill())
-        _GLOBAL_BROWSER_INSTANCE = None
+async def close_browser():
+    """关闭浏览器实例。"""
+    global _BROWSER
+    if _BROWSER is not None:
+        await _BROWSER.kill()
+        _BROWSER = None

@@ -133,5 +133,9 @@ htmlcov/
 # Ignore history directory
 .history/
 
+# Export output
+src/output/
+output/
+
 # Ensure lock files are not ignored
 !*.lock
